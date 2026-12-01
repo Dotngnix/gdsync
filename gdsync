@@ -18,7 +18,7 @@ BUSY_AGE=90            # un archivo modificado hace menos de esto se está escri
 SELF="$(readlink -f "$0")"
 SELF_DIR="$(dirname "$SELF")"
 VERSION="$(cat "$SELF_DIR/VERSION" 2>/dev/null || echo 0.0.0)"
-UPDATE_URL="https://github.com/CamiloFerreira/gdsync/releases/latest/download/update.json"
+UPDATE_URL="https://github.com/Dotngnix/gdsync/releases/latest/download/update.json"
 UPDATE_CACHE="$STATE_DIR/update.json"
 
 # Valores por defecto (se sobreescriben con $CONFIG_FILE)
@@ -26,6 +26,7 @@ REMOTE_NAME="gdrive"
 REMOTE_PATH=""
 LOCAL_PATH=""
 INTERVAL="5min"
+PROXY=""         # opcional: http://, https://, socks4://, socks4a://, socks5://, socks5h://
 
 export PATH="$BIN_DIR:$PATH"
 
@@ -40,7 +41,7 @@ load_config() {
   local k v
   while IFS= read -r -d '' k && IFS= read -r -d '' v; do
     case "$k" in
-      REMOTE_NAME|REMOTE_PATH|LOCAL_PATH|INTERVAL) printf -v "$k" '%s' "$v" ;;
+      REMOTE_NAME|REMOTE_PATH|LOCAL_PATH|INTERVAL|PROXY) printf -v "$k" '%s' "$v" ;;
     esac
   done < <(python3 -c '
 import shlex, sys
@@ -70,6 +71,7 @@ save_config() {
     printf 'REMOTE_PATH=%s\n' "$(squote "$REMOTE_PATH")"
     printf 'LOCAL_PATH=%s\n' "$(squote "$LOCAL_PATH")"
     printf 'INTERVAL=%s\n' "$(squote "$INTERVAL")"
+    printf 'PROXY=%s\n' "$(squote "$PROXY")"
   } > "$tmp"
   mv -f "$tmp" "$CONFIG_FILE"
   info "Config guardada en $CONFIG_FILE"
@@ -103,6 +105,160 @@ validate_config() {
   [[ "$REMOTE_PATH" != *$'\n'* ]] || die "Carpeta de Drive inválida"
   [[ "/$REMOTE_PATH/" != */../* ]] || die "Carpeta de Drive inválida"
   check_local_path "$LOCAL_PATH"
+}
+
+# Proxy opcional: esquema://[usuario[:clave]@]host:puerto
+valid_proxy() {
+  [[ "$1" =~ ^(https?|socks4a?|socks5h?)://([^@/[:space:]]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})/?$ ]] \
+    && (( 10#${BASH_REMATCH[4]} > 0 && 10#${BASH_REMATCH[4]} < 65536 ))
+}
+
+# Puente local HTTP CONNECT -> SOCKS4/4a. rclone (Go) y curl entienden proxies
+# http(s) y socks5, pero Go no habla SOCKS4. Escucha solo en 127.0.0.1, escribe
+# el puerto en $2 («-» = stdout) y termina cuando muere el proceso que lo lanzó.
+socks4_bridge_py() {
+  cat <<'PY'
+import os, socket, sys, threading, time, urllib.parse
+u = urllib.parse.urlsplit(sys.argv[1])
+SOCKS = (u.hostname, u.port)
+USER = urllib.parse.unquote(u.username or "").encode()
+REMOTE_DNS = u.scheme == "socks4a"
+parent = os.getppid()
+BAD = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+
+def pipe(a, b):
+    try:
+        while True:
+            d = a.recv(65536)
+            if not d:
+                break
+            b.sendall(d)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+def handle(c):
+    s = None
+    try:
+        c.settimeout(30)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            d = c.recv(4096)
+            if not d or len(head) > 16384:
+                return
+            head += d
+        req = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+        if len(req) != 3 or req[0].upper() != "CONNECT":
+            c.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+            return
+        host, _, port = req[1].rpartition(":")
+        host, port = host.strip("[]"), int(port)
+        if REMOTE_DNS:
+            ip, tail = b"\0\0\0\1", host.encode("idna") + b"\0"
+        else:
+            ip, tail = socket.inet_aton(socket.gethostbyname(host)), b""
+        s = socket.create_connection(SOCKS, timeout=30)
+        s.sendall(b"\x04\x01" + port.to_bytes(2, "big") + ip + USER + b"\0" + tail)
+        r = b""
+        while len(r) < 8:
+            d = s.recv(8 - len(r))
+            if not d:
+                break
+            r += d
+        if len(r) < 8 or r[1] != 0x5A:
+            c.sendall(BAD)
+            return
+        c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        c.settimeout(None)
+        s.settimeout(None)
+        t = threading.Thread(target=pipe, args=(s, c), daemon=True)
+        t.start()
+        pipe(c, s)
+        t.join()
+    except (OSError, ValueError, UnicodeError, OverflowError):
+        try:
+            c.sendall(BAD)
+        except OSError:
+            pass
+    finally:
+        for x in (s, c):
+            if x is not None:
+                x.close()
+
+def watchdog():
+    while os.getppid() == parent:
+        time.sleep(2)
+    os._exit(0)
+
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(64)
+port = str(srv.getsockname()[1])
+if sys.argv[2] == "-":
+    print(port, flush=True)
+else:
+    with open(sys.argv[2] + ".tmp", "w") as f:
+        f.write(port)
+    os.replace(sys.argv[2] + ".tmp", sys.argv[2])
+threading.Thread(target=watchdog, daemon=True).start()
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=handle, args=(c,), daemon=True).start()
+PY
+}
+
+# Exporta las variables de proxy para rclone y curl (si PROXY está configurado).
+use_proxy() {
+  [[ -n "$PROXY" && -z "${GDSYNC_PROXY_ON:-}" ]] || return 0
+  valid_proxy "$PROXY" || die "Proxy inválido: usa esquema://host:puerto (http, https, socks4, socks4a, socks5, socks5h)"
+  local url="$PROXY" portf i
+  case "$url" in
+    socks5h://*) url="socks5://${url#socks5h://}" ;;   # Go ya resuelve el DNS en el proxy
+    socks4*://*)
+      portf="$(mktemp "${TMPDIR:-/tmp}/gdsync-proxy.XXXXXX")"
+      rm -f "$portf"
+      python3 -c "$(socks4_bridge_py)" "$PROXY" "$portf" </dev/null >/dev/null 2>&1 &
+      BRIDGE_PID=$!
+      trap '[[ -n "${BRIDGE_PID:-}" ]] && kill "$BRIDGE_PID" 2>/dev/null; true' EXIT
+      for (( i = 0; i < 50; i++ )); do [[ -s "$portf" ]] && break; sleep 0.1; done
+      [[ -s "$portf" ]] || die "No se pudo iniciar el puente SOCKS4"
+      url="http://127.0.0.1:$(cat "$portf")"
+      rm -f "$portf" ;;
+  esac
+  export HTTPS_PROXY="$url" HTTP_PROXY="$url" https_proxy="$url" http_proxy="$url" \
+         NO_PROXY="localhost,127.0.0.1,::1" no_proxy="localhost,127.0.0.1,::1" GDSYNC_PROXY_ON=1
+}
+
+cmd_proxy() {
+  load_config
+  case "${1:-}" in
+    "") [[ -n "$PROXY" ]] && echo "Proxy: ${PROXY/\/\/*@//***@}" || echo "Proxy: ninguno (conexión directa)" ;;
+    off|none|"-") PROXY=""; save_config ;;
+    test)
+      [[ -n "$PROXY" ]] || die "No hay proxy configurado"
+      use_proxy
+      local out
+      # Cualquier respuesta de la API de Google (aunque sea un error de cuota) prueba que el proxy llega
+      if out="$(rclone lsf "$REMOTE_NAME:" --max-depth 1 --dirs-only --drive-skip-gdocs \
+                 --contimeout 15s --timeout 20s --retries 1 --low-level-retries 1 2>&1 >/dev/null)" \
+         || [[ "$out" == *"googleapi: Error"* ]]; then
+        info "Google Drive responde a través del proxy"
+      else
+        printf '%s\n' "$out" | tail -n 3 >&2
+        die "Google Drive no responde a través del proxy"
+      fi ;;
+    *) valid_proxy "$1" || die "Proxy inválido: $1 (ej: socks5://127.0.0.1:1080)"
+       PROXY="$1"; save_config ;;
+  esac
+}
+
+cmd_proxy_bridge() {
+  valid_proxy "${1:-}" && [[ "$1" == socks4* ]] || die "Uso: $APP proxy-bridge socks4://host:puerto"
+  exec python3 -c "$(socks4_bridge_py)" "$1" -
 }
 
 # Escapa un valor para un archivo unit de systemd (% y $ son especiales)
@@ -140,6 +296,8 @@ cmd_install_rclone() {
     return 0
   fi
   info "Instalando rclone (última versión) en $BIN_DIR sin sudo..."
+  load_config
+  use_proxy
   command -v curl >/dev/null || die "Falta curl: sudo apt install curl"
   command -v unzip >/dev/null || die "Falta unzip: sudo apt install unzip"
   local arch
@@ -169,6 +327,7 @@ cmd_install_rclone() {
 
 cmd_auth() {
   load_config
+  use_proxy
   if rclone listremotes 2>/dev/null | grep -qx "$REMOTE_NAME:"; then
     info "Remote '$REMOTE_NAME' ya existe. Para rehacerlo: rclone config delete $REMOTE_NAME"
     return 0
@@ -180,6 +339,7 @@ cmd_auth() {
 
 cmd_choose() {
   load_config
+  use_proxy
   rclone listremotes | grep -qx "$REMOTE_NAME:" || die "No hay remote '$REMOTE_NAME'. Ejecuta: $APP auth"
 
   local cur="" choice
@@ -424,6 +584,8 @@ dedupe_remote() {
 cmd_sync() {
   mkdir -p "$STATE_DIR"
   SYNC_LOG="$LOG_FILE"   # los errores de gdsync también van al log que lee la app
+  load_config
+  use_proxy
   security_gate
   local -a extra=()
   # Primer sync (o tras cambiar carpeta / filtros): necesita --resync
@@ -447,9 +609,9 @@ cmd_sync() {
   fi
 }
 
-cmd_resync() { mkdir -p "$STATE_DIR"; SYNC_LOG="$LOG_FILE"; security_gate; bisync --resync "$@"; info "Resync OK"; }
+cmd_resync() { mkdir -p "$STATE_DIR"; SYNC_LOG="$LOG_FILE"; load_config; use_proxy; security_gate; bisync --resync "$@"; info "Resync OK"; }
 
-cmd_dry_run() { mkdir -p "$STATE_DIR"; LOG_FILE=/dev/stderr; bisync --dry-run "$@"; }
+cmd_dry_run() { mkdir -p "$STATE_DIR"; LOG_FILE=/dev/stderr; load_config; use_proxy; bisync --dry-run "$@"; }
 
 cmd_enable() {
   load_config
@@ -611,6 +773,7 @@ Uso: $APP <comando>
   disable         Desactiva sync automático
   status          Estado y próxima ejecución
   logs [N]        Últimas N líneas del log (def. 50)
+  proxy [URL|off|test]  Proxy para llegar a Drive (http, https, socks4, socks4a, socks5, socks5h)
   version         Muestra la versión
   ui              Abre la app de escritorio
   desktop         Instala la app en el menú de aplicaciones
@@ -633,6 +796,8 @@ case "${1:-}" in
   disable)        shift; cmd_disable "$@" ;;
   status)         shift; cmd_status "$@" ;;
   logs)           shift; cmd_logs "$@" ;;
+  proxy)          shift; cmd_proxy "$@" ;;
+  proxy-bridge)   shift; cmd_proxy_bridge "$@" ;;
   ui)             shift; cmd_ui "$@" ;;
   version|-V|--version) echo "gdsync $VERSION" ;;
   desktop)        shift; cmd_desktop "$@" ;;

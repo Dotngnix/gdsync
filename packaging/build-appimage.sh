@@ -37,7 +37,7 @@ cat > "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml" <<EOF
   <summary>Keep a Google Drive folder in sync with this computer</summary>
   <description><p>GTK4 app with a tray icon that keeps one Google Drive folder in two-way sync using rclone bisync.</p></description>
   <launchable type="desktop-id">$APP_ID.desktop</launchable>
-  <url type="homepage">https://github.com/CamiloFerreira/gdsync</url>
+  <url type="homepage">https://github.com/Dotngnix/gdsync</url>
   <releases><release version="$VERSION"/></releases>
 </component>
 EOF

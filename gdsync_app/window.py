@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import threading
+import urllib.parse
 from pathlib import Path
 from typing import Callable
 
@@ -405,6 +406,8 @@ class MainWindow(Adw.ApplicationWindow):
             self.app.start_job("reauth", (self.status.config if self.status else core.read_config())["REMOTE_NAME"])
         elif d.action == "open-folder":
             self.app.open_folder()
+        elif d.action == "proxy":
+            self.show_proxy()
         elif d.action == "url" and d.url:
             Gtk.UriLauncher.new(d.url).launch(self, None, None)
 
@@ -829,6 +832,8 @@ class MainWindow(Adw.ApplicationWindow):
         g_fadv.add(exp)
         page.add(g_fadv)
 
+        self._build_proxy(page)
+
         g_upd = Adw.PreferencesGroup(title="Actualizaciones")
         self.row_app_update = Adw.ActionRow(title="gdsync", subtitle="—")
         self.row_app_update.add_prefix(Gtk.Image(icon_name="software-update-available-symbolic"))
@@ -858,6 +863,132 @@ class MainWindow(Adw.ApplicationWindow):
 
         self.stack.add_titled_with_icon(page, "settings", "Ajustes", "emblem-system-symbolic")
 
+    # ---------------------------------------------------------------- proxy
+
+    PROXY_KINDS = (("", "Sin proxy (conexión directa)"), ("http", "HTTP"), ("https", "HTTPS"),
+                   ("socks4", "SOCKS4"), ("socks4a", "SOCKS4a (DNS en el proxy)"),
+                   ("socks5", "SOCKS5"), ("socks5h", "SOCKS5h (DNS en el proxy)"))
+
+    def _build_proxy(self, page):
+        self.g_proxy = g = Adw.PreferencesGroup(
+            title="Conexión",
+            description="Si tu red bloquea Google Drive, la sincronización puede pasar por un proxy "
+                        "HTTP, SOCKS4 o SOCKS5.")
+        bx = Gtk.Box(spacing=6, valign=Gtk.Align.CENTER)
+        self.b_proxy_test = Gtk.Button(label="Probar", tooltip_text="Comprobar que Google Drive responde a través del proxy")
+        self.b_proxy_test.connect("clicked", lambda *_: self._proxy_test())
+        self.b_proxy_save = Gtk.Button(label="Guardar", css_classes=["suggested-action"], sensitive=False)
+        self.b_proxy_save.connect("clicked", lambda *_: self._proxy_save())
+        bx.append(self.b_proxy_test)
+        bx.append(self.b_proxy_save)
+        g.set_header_suffix(bx)
+        self.row_proxy_kind = Adw.ComboRow(title="Proxy", model=Gtk.StringList.new([k[1] for k in self.PROXY_KINDS]))
+        self.row_proxy_kind.add_prefix(Gtk.Image(icon_name="network-wired-symbolic"))
+        self.row_proxy_host = Adw.EntryRow(title="Servidor (host:puerto, ej. 127.0.0.1:1080)")
+        self.row_proxy_user = Adw.EntryRow(title="Usuario (opcional)")
+        self.row_proxy_pass = Adw.PasswordEntryRow(title="Contraseña (opcional)")
+        self.row_proxy_kind.connect("notify::selected", lambda *_: self._proxy_changed())
+        for r in (self.row_proxy_host, self.row_proxy_user, self.row_proxy_pass):
+            r.connect("changed", lambda *_: self._proxy_changed())
+        self.row_proxy_host.connect("entry-activated", lambda *_: self._proxy_save())
+        for r in (self.row_proxy_kind, self.row_proxy_host, self.row_proxy_user, self.row_proxy_pass):
+            g.add(r)
+        page.add(g)
+        self._proxy_saved = ""
+        self._proxy_loading = False
+
+    def _proxy_url(self) -> str:
+        kind = self.PROXY_KINDS[self.row_proxy_kind.get_selected()][0]
+        host = self.row_proxy_host.get_text().strip()
+        if not kind or not host:
+            return ""
+        if "://" in host:
+            host = host.split("://", 1)[1]
+        user = self.row_proxy_user.get_text().strip()
+        pw = self.row_proxy_pass.get_text() if not kind.startswith("socks4") else ""
+        auth = ""
+        if user:
+            auth = urllib.parse.quote(user, safe="")
+            if pw:
+                auth += ":" + urllib.parse.quote(pw, safe="")
+            auth += "@"
+        return f"{kind}://{auth}{host}"
+
+    def _proxy_changed(self):
+        if self._proxy_loading:
+            return
+        kind = self.PROXY_KINDS[self.row_proxy_kind.get_selected()][0]
+        for r in (self.row_proxy_host, self.row_proxy_user):
+            r.set_sensitive(bool(kind))
+        self.row_proxy_pass.set_sensitive(bool(kind) and not kind.startswith("socks4"))
+        self.b_proxy_test.set_sensitive(bool(self._proxy_url()))
+        self.b_proxy_save.set_sensitive(self._proxy_url() != self._proxy_saved or (bool(kind) and not self._proxy_url()))
+
+    def _load_proxy(self):
+        url = core.read_config().get("PROXY", "")
+        self._proxy_saved = url
+        self._proxy_loading = True
+        try:
+            u = urllib.parse.urlsplit(url) if url else None
+            kinds = [k[0] for k in self.PROXY_KINDS]
+            self.row_proxy_kind.set_selected(kinds.index(u.scheme) if u and u.scheme in kinds else 0)
+            host = ""
+            if u and u.hostname:
+                h = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+                host = f"{h}:{u.port}" if u.port else h
+            self.row_proxy_host.set_text(host)
+            self.row_proxy_user.set_text(urllib.parse.unquote(u.username or "") if u else "")
+            self.row_proxy_pass.set_text(urllib.parse.unquote(u.password or "") if u else "")
+        finally:
+            self._proxy_loading = False
+        self._proxy_changed()
+
+    def _proxy_save(self):
+        try:
+            url = core.check_proxy(self._proxy_url())
+        except core.CoreError as e:
+            self.toast(str(e), 6)
+            return
+        if self.PROXY_KINDS[self.row_proxy_kind.get_selected()][0] and not url:
+            self.toast("Escribe el servidor del proxy (host:puerto)", 5)
+            return
+
+        def work():
+            cfg = core.read_config()
+            cfg["PROXY"] = url
+            core.write_config(cfg)
+            core.apply_proxy(url)
+
+        def done(_):
+            self._proxy_saved = url
+            self._proxy_changed()
+            self.toast("Proxy guardado" if url else "Proxy desactivado: conexión directa")
+
+        bg(work, done, lambda e: self.toast(f"No se pudo guardar el proxy: {e}", 6))
+
+    def _proxy_test(self):
+        url = self._proxy_url()
+        remote = (self.status.config if self.status else core.read_config())["REMOTE_NAME"]
+        self.b_proxy_test.set_sensitive(False)
+        self.b_proxy_test.set_label("Probando…")
+
+        def end(msg):
+            self.b_proxy_test.set_label("Probar")
+            self._proxy_changed()
+            self.toast(msg, 6)
+
+        bg(lambda: core.test_proxy(url, remote),
+           lambda _: end("El proxy funciona: Google Drive responde"),
+           lambda e: end(f"El proxy no funciona: {e}"))
+
+    def show_proxy(self):
+        self.present()
+        self.stack.set_visible_child_name("settings")
+        self._load_proxy()
+        if self.row_proxy_kind.get_selected() == 0:
+            self.row_proxy_kind.set_selected(self.PROXY_KINDS.index(("socks5", "SOCKS5")))
+        self.row_proxy_host.grab_focus()
+
     def load_settings(self):
         self.row_autostart.handler_block(self._as_handler)
         self.row_autostart.set_active(core.autostart_enabled())
@@ -865,6 +996,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.row_notify.set_active(self.app.settings_get("notify", True))
         self.row_autoclean.set_active(self.app.settings_get("auto_clean", True))
         self._load_filters()
+        self._load_proxy()
         self.row_rclone.set_subtitle((self.status.rclone if self.status and self.status.rclone else "No instalado"))
         self._load_accounts()
 

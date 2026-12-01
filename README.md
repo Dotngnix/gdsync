@@ -4,7 +4,7 @@ App de escritorio (GTK4 + libadwaita) con icono en la barra superior que mantien
 
 ## Instalación
 
-Descarga el paquete desde [Releases](https://github.com/CamiloFerreira/gdsync/releases/latest):
+Descarga el paquete desde [Releases](https://github.com/Dotngnix/gdsync/releases/latest):
 
 **Ubuntu / Debian (.deb)**
 ```bash
@@ -18,7 +18,7 @@ chmod +x gdsync-*-x86_64.AppImage && ./gdsync-*-x86_64.AppImage
 
 **Desde el código**
 ```bash
-git clone https://github.com/CamiloFerreira/gdsync && cd gdsync
+git clone https://github.com/Dotngnix/gdsync && cd gdsync
 ./gdsync desktop        # añade la app al menú de aplicaciones
 ```
 

@@ -1,4 +1,4 @@
 {
-  "min_supported": "1.0.1",
-  "advisory": "Corrige ejecución de código vía archivo de configuración, descarga de rclone sin verificar, posibilidad de sincronizar carpetas de credenciales (~/.ssh, ~/.config), inyección en units de systemd y validación del actualizador. Actualizar es obligatorio."
+  "min_supported": "1.5.0",
+  "advisory": "Actualización obligatoria: el proyecto se movió a github.com/Dotngnix/gdsync (las versiones anteriores dejarán de recibir actualizaciones cuando el nombre viejo deje de redirigir). Además: proxy HTTP/SOCKS4/SOCKS5 para redes que bloquean Google Drive y permisos de escritura restaurados en discos NTFS."
 }

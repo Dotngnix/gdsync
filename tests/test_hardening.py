@@ -200,7 +200,7 @@ class TestDiagnose(unittest.TestCase):
             "resync": ("resync", ["ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings"]),
             "deletes": ("resync", ["ERROR : Safety abort: too many deletes (>50%, 10 of 12)", "Bisync aborted"]),
             "quota": ("url", ["ERROR : googleapi: Error 403: Quota exceeded for quota metric", "Bisync aborted"]),
-            "net": (None, ["ERROR : dial tcp: lookup www.googleapis.com: no such host", "Bisync aborted"]),
+            "net": ("proxy", ["ERROR : dial tcp: lookup www.googleapis.com: no such host", "Bisync aborted"]),
             "disk": ("open-folder", ["2026/11/15 10:00:00 gdsync ERROR: El disco de /mnt/x no está conectado"]),
             "perm": ("open-folder", ["2026/11/15 10:00:00 gdsync ERROR: Sin permiso para escribir en /mnt/x"]),
         }
@@ -447,6 +447,11 @@ class TestUpdater(unittest.TestCase):
         for asset in cases:
             with self.subTest(asset=asset), self.assertRaises(core.CoreError):
                 updater._download(asset, TMP / "x", "1.2.0")
+
+    def test_both_repo_names_are_accepted_and_nothing_else(self):
+        self.assertEqual(len(updater.ALLOWED_PREFIXES), 2)
+        for p in updater.ALLOWED_PREFIXES:
+            self.assertRegex(p, r"^https://github\.com/(Dotngnix|CamiloFerreira)/gdsync/releases/download/$")
 
     def test_apply_refuses_downgrade(self):
         with self.assertRaises(core.CoreError):
@@ -734,3 +739,105 @@ class TestBusyAndDedupe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestProxy(unittest.TestCase):
+    GOOD = ("http://127.0.0.1:8080", "https://proxy.empresa.cl:3128", "socks4://10.0.0.1:1080",
+            "socks4a://u@h:1080", "socks5://user:p%40ss@h.example:1080", "socks5h://[::1]:9050")
+    BAD = ("ftp://h:21", "socks5://h", "socks5://h:99999", "socks5://h:1080/x", "socks5://h :1080",
+           "http://h:80\nExecStart=x", "socks5://a@b@h:1")
+
+    def test_check_proxy(self):
+        for u in self.GOOD:
+            self.assertEqual(core.check_proxy(u), u)
+        self.assertEqual(core.check_proxy("  "), "")
+        self.assertEqual(core.check_proxy("h:3128"), "http://h:3128")
+        for u in self.BAD:
+            with self.subTest(u=u), self.assertRaises(core.CoreError):
+                core.check_proxy(u)
+
+    def test_cli_and_app_agree(self):
+        src = f"source <(sed -n '/^valid_proxy()/,/^}}/p' {GDSYNC}); valid_proxy \"$1\""
+        for u in self.GOOD + self.BAD:
+            ok_cli = subprocess.run(["bash", "-c", src, "_", u], capture_output=True).returncode == 0
+            try:
+                core.check_proxy(u)
+                ok_py = True
+            except core.CoreError:
+                ok_py = False
+            self.assertEqual(ok_cli, ok_py, u)
+
+    def test_proxy_survives_both_config_writers(self):
+        core.write_config({**core.DEFAULTS, "PROXY": "socks5://u:p'x@h:1080"})
+        script = (f"source <(sed -n '/^info()/p;/^squote()/p;/^save_config()/,/^}}/p;/^load_config()/,/^}}/p' {GDSYNC}); "
+                  f"CONFIG_DIR={core.CONFIG_DIR}; CONFIG_FILE={core.CONFIG_FILE}; REMOTE_NAME=gdrive; "
+                  "REMOTE_PATH=x; LOCAL_PATH=; INTERVAL=5min; PROXY=; load_config; save_config")
+        subprocess.run(["bash", "-c", script], check=True, capture_output=True)
+        self.assertEqual(core.read_config()["PROXY"], "socks5://u:p'x@h:1080")
+        core.save_config("gdrive", "X", str(HOME / "DriveProxy"), "5min")
+        self.assertEqual(core.read_config()["PROXY"], "socks5://u:p'x@h:1080")
+
+    def test_cli_proxy_command(self):
+        core.write_config(dict(core.DEFAULTS))
+        self.assertNotEqual(cli("proxy", "nada://x").returncode, 0)
+        self.assertEqual(cli("proxy", "socks5://u:secreta@h:1080").returncode, 0)
+        self.assertEqual(core.read_config()["PROXY"], "socks5://u:secreta@h:1080")
+        out = cli("proxy").stdout
+        self.assertIn("***@h:1080", out)
+        self.assertNotIn("secreta", out)
+        cli("proxy", "off")
+        self.assertEqual(core.read_config()["PROXY"], "")
+
+    def test_proxy_env(self):
+        env, bridge = core.proxy_env("socks5h://h:1080")
+        self.assertIsNone(bridge)
+        self.assertEqual(env["HTTPS_PROXY"], "socks5://h:1080")
+        self.assertIn("127.0.0.1", env["NO_PROXY"])
+        self.assertEqual(core.proxy_env(""), ({}, None))
+
+    def test_diagnose_suggests_proxy(self):
+        d = core.diagnose(["2026/12/01 10:00:00 ERROR : dial tcp 142.250.0.1:443: i/o timeout",
+                           "2026/12/01 10:00:01 ERROR : Bisync aborted"])
+        self.assertEqual(d.action, "proxy")
+        d = core.diagnose(["ERROR : proxyconnect tcp: dial tcp 127.0.0.1:1080: connection refused",
+                           "ERROR : Bisync aborted"])
+        self.assertEqual(d.title, "El proxy no responde")
+
+    def test_socks4_bridge_end_to_end(self):
+        """CONNECT al puente -> petición SOCKS4a correcta -> datos en ambos sentidos."""
+        import socket
+        import threading
+        seen = {}
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def fake_socks():
+            c, _ = srv.accept()
+            req = b""
+            while req.count(b"\0") < 2 or len(req) < 9:
+                req += c.recv(512)
+            seen["req"] = req
+            c.sendall(b"\x00\x5a" + b"\0" * 6)
+            c.sendall(c.recv(100).upper())
+            c.close()
+
+        threading.Thread(target=fake_socks, daemon=True).start()
+        bridge, url = core.start_bridge(f"socks4a://yo@127.0.0.1:{srv.getsockname()[1]}")
+        try:
+            port = int(url.rsplit(":", 1)[1])
+            c = socket.create_connection(("127.0.0.1", port), timeout=10)
+            c.sendall(b"CONNECT www.googleapis.com:443 HTTP/1.1\r\nHost: www.googleapis.com:443\r\n\r\n")
+            self.assertTrue(c.recv(100).startswith(b"HTTP/1.1 200"))
+            c.sendall(b"hola")
+            self.assertEqual(c.recv(100), b"HOLA")
+            c.close()
+        finally:
+            bridge.kill()
+            bridge.wait()
+            bridge.stdout.close()
+            srv.close()
+        req = seen["req"]
+        self.assertEqual(req[:4], b"\x04\x01\x01\xbb")          # versión 4, CONNECT, puerto 443
+        self.assertEqual(req[4:8], b"\0\0\0\1")                 # 4a: DNS en el proxy
+        self.assertEqual(req[8:], b"yo\0www.googleapis.com\0")

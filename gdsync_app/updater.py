@@ -26,11 +26,16 @@ from pathlib import Path
 from . import core
 from . import __version__
 
-REPO = "CamiloFerreira/gdsync"
+REPO = "Dotngnix/gdsync"
+LEGACY_REPO = "CamiloFerreira/gdsync"   # nombre anterior de la cuenta (GitHub redirige)
 UPDATE_URL = f"https://github.com/{REPO}/releases/latest/download/update.json"
 RELEASES_URL = f"https://github.com/{REPO}/releases/latest"
 CACHE = core.STATE_DIR / "update.json"  # compartido con el CLI (security_gate)
 ALLOWED_PREFIX = f"https://github.com/{REPO}/releases/download/"
+# update.json sigue anunciando las URLs con el nombre anterior para que las versiones < 1.5.0
+# (que solo aceptan ese prefijo) puedan actualizarse. Es seguro aceptarlo: el manifiesto se
+# descarga del repo nuevo y el SHA-256 de cada archivo tiene que coincidir.
+ALLOWED_PREFIXES = (ALLOWED_PREFIX, f"https://github.com/{LEGACY_REPO}/releases/download/")
 MAX_ASSET = 200 * 1024 * 1024
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
@@ -112,7 +117,7 @@ def _download(asset: dict, dest: Path, version: str, progress=None) -> Path:
     url, sha = str(asset.get("url", "")), str(asset.get("sha256", ""))
     # La URL debe ser de ESTE repo y del tag de la versión anunciada:
     # impide anunciar «1.9.9» y servir un binario viejo y vulnerable.
-    if (not VERSION_RE.fullmatch(version) or not url.startswith(f"{ALLOWED_PREFIX}v{version}/")
+    if (not VERSION_RE.fullmatch(version) or not url.startswith(tuple(f"{p}v{version}/" for p in ALLOWED_PREFIXES))
             or "/../" in url or not re.fullmatch(r"[0-9a-f]{64}", sha)):
         raise core.CoreError("Datos de actualización inválidos")
     h = hashlib.sha256()

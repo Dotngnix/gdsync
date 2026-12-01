@@ -25,8 +25,8 @@ Architecture: all
 Installed-Size: $SIZE
 Depends: python3 (>= 3.10), python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), curl, unzip, systemd
 Recommends: gnome-shell-extension-appindicator, libnotify-bin
-Maintainer: CamiloFerreira <https://github.com/CamiloFerreira/gdsync>
-Homepage: https://github.com/CamiloFerreira/gdsync
+Maintainer: Dotngnix <https://github.com/Dotngnix/gdsync>
+Homepage: https://github.com/Dotngnix/gdsync
 Description: Google Drive folder sync for the Linux desktop
  GTK4/libadwaita app with a tray icon that keeps one Google Drive folder
  in two-way sync with a local folder, using rclone bisync and a systemd

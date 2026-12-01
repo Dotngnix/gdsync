@@ -23,7 +23,7 @@ Cada release publica `update.json`:
 
 - **App**: si `version actual < min_supported`, muestra un diálogo que no se puede cerrar, deja de lanzar sincronizaciones y ofrece *Actualizar ahora*.
 - **CLI / timer systemd**: `gdsync sync` consulta `update.json` (como mucho cada 6 h, con caché offline). Si la versión es vulnerable, no sincroniza, escribe el error en el log y envía una notificación crítica.
-- **Integridad**: la app solo descarga desde `github.com/CamiloFerreira/gdsync/releases/download/` y verifica el SHA-256 antes de instalar.
+- **Integridad**: la app solo descarga desde `github.com/Dotngnix/gdsync/releases/download/` y verifica el SHA-256 antes de instalar.
 
 ## Publicar un parche de seguridad (mantenedor)
 

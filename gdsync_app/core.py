@@ -33,7 +33,7 @@ ENV = dict(os.environ)
 ENV["PATH"] = f"{BIN_DIR}:{ENV.get('PATH', '')}"
 ENV["NO_COLOR"] = "1"
 
-DEFAULTS = {"REMOTE_NAME": "gdrive", "REMOTE_PATH": "", "LOCAL_PATH": "", "INTERVAL": "5min"}
+DEFAULTS = {"REMOTE_NAME": "gdrive", "REMOTE_PATH": "", "LOCAL_PATH": "", "INTERVAL": "5min", "PROXY": ""}
 CONFIG_KEYS = tuple(DEFAULTS)
 DEFAULT_FILTERS = """# Reglas de exclusión rclone (https://rclone.org/filtering/)
 - .~lock.*
@@ -104,6 +104,117 @@ def write_config(cfg: dict) -> None:
 ROOT = "/"  # REMOTE_PATH para sincronizar toda «Mi unidad»
 
 
+# ------------------------------------------------------------------ proxy
+# Mismo formato que valid_proxy() en gdsync. rclone (Go) y curl hablan http(s) y
+# socks5; para socks4/4a se usa el puente local de «gdsync proxy-bridge».
+PROXY_RE = re.compile(r"^(https?|socks4a?|socks5h?)://([^@/\s]+@)?([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\]):(\d{1,5})/?$")
+PROXY_VARS = ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
+NO_PROXY = "localhost,127.0.0.1,::1"
+_proxy_lock = threading.Lock()
+_proxy_cur: str | None = None
+_proxy_bridge: subprocess.Popen | None = None
+
+
+def check_proxy(url: str) -> str:
+    """Normaliza y valida una URL de proxy. "" = sin proxy. Lanza CoreError si no es válida."""
+    url = url.strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = "http://" + url
+    m = PROXY_RE.match(url)
+    if not m or not 0 < int(m.group(4)) < 65536:
+        raise CoreError("Proxy inválido. Usa esquema://host:puerto, por ejemplo socks5://127.0.0.1:1080 "
+                        "(esquemas: http, https, socks4, socks4a, socks5, socks5h).")
+    return url.rstrip("/")
+
+
+def mask_proxy(url: str) -> str:
+    return re.sub(r"//[^@/]+@", "//***@", url)
+
+
+def start_bridge(url: str) -> tuple[subprocess.Popen, str]:
+    """Lanza el puente HTTP CONNECT -> SOCKS4 y devuelve (proceso, http://127.0.0.1:puerto)."""
+    p = subprocess.Popen([str(GDSYNC), "proxy-bridge", url], stdout=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, env=ENV)
+    out: list[str] = []
+    t = threading.Thread(target=lambda: out.append(p.stdout.readline()), daemon=True)
+    t.start()
+    t.join(10)
+    port = out[0].strip() if out else ""
+    if not port.isdigit():
+        p.kill()
+        raise CoreError("No se pudo iniciar el puente SOCKS4")
+    return p, f"http://127.0.0.1:{port}"
+
+
+def proxy_env(url: str) -> tuple[dict, subprocess.Popen | None]:
+    """Variables de entorno para usar `url` (ya validada). Devuelve también el puente si hizo falta."""
+    if not url:
+        return {}, None
+    bridge = None
+    eff = url
+    if url.startswith("socks5h://"):
+        eff = "socks5://" + url[len("socks5h://"):]   # Go resuelve el DNS en el proxy igualmente
+    elif url.startswith("socks4"):
+        bridge, eff = start_bridge(url)
+    env = {k: eff for k in PROXY_VARS}
+    env.update(NO_PROXY=NO_PROXY, no_proxy=NO_PROXY)
+    return env, bridge
+
+
+def apply_proxy(url: str) -> None:
+    """Aplica el proxy a los procesos que lanza la app (rclone, gdsync) y, si es
+    http(s) o socks4, también a las peticiones propias (actualizaciones)."""
+    global _proxy_cur, _proxy_bridge
+    try:
+        url = check_proxy(url)
+    except CoreError:
+        url = ""
+    with _proxy_lock:
+        alive = _proxy_bridge is None or _proxy_bridge.poll() is None
+        if url == _proxy_cur and alive:
+            return
+        if _proxy_bridge is not None:
+            _proxy_bridge.kill()
+            _proxy_bridge = None
+        for k in PROXY_VARS + ("NO_PROXY", "no_proxy"):
+            ENV.pop(k, None)
+            os.environ.pop(k, None)
+        _proxy_cur = url
+        if not url:
+            return
+        try:
+            env, _proxy_bridge = proxy_env(url)
+        except CoreError:
+            _proxy_cur = None   # se reintenta en el próximo estado
+            return
+        ENV.update(env)
+        if env["HTTPS_PROXY"].startswith("http"):   # urllib no habla socks
+            os.environ.update(env)
+
+
+def test_proxy(url: str, remote: str) -> None:
+    """Comprueba que Google Drive responde a través de `url`. Lanza CoreError si no."""
+    url = check_proxy(url)
+    env, bridge = proxy_env(url)
+    try:
+        e = {k: v for k, v in ENV.items() if k not in PROXY_VARS}
+        e.update(env)
+        r = subprocess.run([rclone_bin() or "rclone", "lsf", f"{remote}:", "--max-depth", "1", "--dirs-only",
+                            "--drive-skip-gdocs", "--contimeout", "15s", "--timeout", "20s",
+                            "--retries", "1", "--low-level-retries", "1"],
+                           capture_output=True, text=True, timeout=60, env=e)
+        # Cualquier respuesta de la API de Google (aunque sea de cuota) prueba que el proxy llega
+        if r.returncode != 0 and "googleapi: Error" not in (r.stderr or ""):
+            raise CoreError(last_err(r, "Google Drive no responde a través del proxy"))
+    except subprocess.TimeoutExpired:
+        raise CoreError("Tiempo de espera agotado: Google Drive no responde a través del proxy") from None
+    finally:
+        if bridge is not None:
+            bridge.kill()
+
+
 def remote_label(remote_path: str) -> str:
     return "Mi unidad (todo)" if remote_path == ROOT else remote_path
 
@@ -166,7 +277,8 @@ def save_config(remote: str, remote_path: str, local_path: str, interval: str) -
     lp = check_local_path(local_path)
     if not re.fullmatch(r"\d{1,5}(s|min|h|d)", interval):
         raise CoreError("Intervalo inválido")
-    cfg = {"REMOTE_NAME": remote, "REMOTE_PATH": remote_path, "LOCAL_PATH": lp, "INTERVAL": interval}
+    cfg = {"REMOTE_NAME": remote, "REMOTE_PATH": remote_path, "LOCAL_PATH": lp, "INTERVAL": interval,
+           "PROXY": old.get("PROXY", "")}
     target_changed = any(old[k] != cfg[k] for k in ("REMOTE_NAME", "REMOTE_PATH", "LOCAL_PATH"))
     if target_changed and sync_in_progress():
         raise CoreError(BUSY_MSG)
@@ -521,7 +633,7 @@ def last_run_lines(lines: list[str]) -> list[str]:
 class Diagnosis:
     title: str
     detail: str
-    action: str | None = None   # resync | reauth | open-folder | url | None
+    action: str | None = None   # resync | reauth | open-folder | proxy | url | None
     action_label: str = ""
     url: str = ""
 
@@ -562,10 +674,18 @@ def diagnose(lines: list[str]) -> Diagnosis:
                          "Se volverá a intentar en la próxima sincronización. Si pasa seguido, crea tu propio "
                          "client_id de Google Drive (el compartido de rclone tiene límites y se está retirando).",
                          "url", "Cómo hacerlo", DRIVE_CLIENT_ID_URL)
+    has_proxy = bool(read_config().get("PROXY"))
+    if "proxyconnect" in low or "socks connect" in low or (has_proxy and "bad gateway" in low):
+        return Diagnosis("El proxy no responde",
+                         "No se pudo llegar a Google Drive a través del proxy configurado. "
+                         "Revisa que esté encendido y la dirección sea correcta, o quítalo.",
+                         "proxy", "Revisar proxy")
     if any(k in low for k in ("no such host", "dial tcp", "network is unreachable", "i/o timeout",
                               "connection refused", "connection reset", "tls handshake timeout")):
         return Diagnosis("Sin conexión con Google Drive",
-                         "Revisa tu conexión a internet. Se volverá a intentar automáticamente.")
+                         "Revisa tu conexión a internet. Si esta red bloquea Google Drive, configura un proxy "
+                         "(HTTP, SOCKS4 o SOCKS5). Se volverá a intentar automáticamente.",
+                         "proxy", "Revisar proxy" if has_proxy else "Usar un proxy")
     if m:
         return Diagnosis("La sincronización no pudo empezar", m.group(1).strip())
     errs = [l for l in lines if "ERROR" in l]
@@ -591,6 +711,7 @@ def tail(path: Path, n: int) -> list[str]:
 
 def get_status() -> Status:
     cfg = read_config()
+    apply_proxy(cfg.get("PROXY", ""))
     t = systemd_props(f"{APP}.timer", ["UnitFileState", "NextElapseUSecRealtime", "ActiveState"])
     s = systemd_props(f"{APP}.service", ["ActiveState", "Result"])
     st = Status(

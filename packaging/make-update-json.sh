@@ -3,6 +3,8 @@
 # y dist/SHA256SUMS.
 source "$(dirname "$0")/common.sh"
 
+# Las URLs de los archivos usan el nombre anterior de la cuenta (GitHub redirige al nuevo):
+# las versiones < 1.5.0 solo aceptan ese prefijo. Integridad: SHA-256 en este manifiesto.
 BASE="https://github.com/CamiloFerreira/gdsync/releases/download/v$VERSION"
 DEB="gdsync_${VERSION}_all.deb"
 APPIMG="gdsync-${VERSION}-x86_64.AppImage"
@@ -21,7 +23,7 @@ json.dump({
     "version": version,
     "min_supported": rel["min_supported"],
     "advisory": rel.get("advisory", ""),
-    "url": f"https://github.com/CamiloFerreira/gdsync/releases/tag/v{version}",
+    "url": f"https://github.com/Dotngnix/gdsync/releases/tag/v{version}",
     "assets": {
         "deb": {"url": f"{base}/{deb}", "sha256": sha(deb)},
         "appimage": {"url": f"{base}/{appimg}", "sha256": sha(appimg)},
