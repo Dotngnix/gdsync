@@ -298,8 +298,8 @@ cmd_install_rclone() {
   info "Instalando rclone (última versión) en $BIN_DIR sin sudo..."
   load_config
   use_proxy
-  command -v curl >/dev/null || die "Falta curl: sudo apt install curl"
-  command -v unzip >/dev/null || die "Falta unzip: sudo apt install unzip"
+  command -v curl >/dev/null || die "Falta curl: instálalo con el gestor de paquetes de tu sistema"
+  command -v unzip >/dev/null || die "Falta unzip: instálalo con el gestor de paquetes de tu sistema"
   local arch
   case "$(uname -m)" in
     x86_64) arch=amd64 ;;
@@ -328,13 +328,74 @@ cmd_install_rclone() {
 cmd_auth() {
   load_config
   use_proxy
-  if rclone listremotes 2>/dev/null | grep -qx "$REMOTE_NAME:"; then
-    info "Remote '$REMOTE_NAME' ya existe. Para rehacerlo: rclone config delete $REMOTE_NAME"
-    return 0
+  local renew="" json="" cid="" secret="" state
+  while (( $# )); do
+    case "$1" in
+      --renew) renew=1 ;;
+      -*) die "Uso: $APP auth [--renew] [client_secret.json]" ;;
+      *) json="$1" ;;
+    esac
+    shift
+  done
+  state="$(remote_state)"
+  case "$state" in
+    other) die "El remote '$REMOTE_NAME' ya existe en rclone y no es de Google Drive" ;;
+    connected)
+      if [[ -z "$renew$json" ]]; then
+        info "La cuenta '$REMOTE_NAME' ya está conectada. Para cambiar las credenciales: $APP auth --renew"
+        return 0
+      fi ;;
+  esac
+
+  if [[ -n "$json" ]]; then
+    local out
+    out="$(client_from_json "$json")" || die "'$json' no es el JSON de un cliente OAuth de tipo «App de escritorio»"
+    { read -r cid; read -r secret; } <<<"$out"
+  elif [[ -t 0 ]]; then
+    info "rclone está retirando su acceso compartido a Google: usa tus propias credenciales (gratis)."
+    echo "    1. Activa la API:       https://console.cloud.google.com/apis/library/drive.googleapis.com"
+    echo "    2. Publica la app:      https://console.cloud.google.com/auth/audience"
+    echo "    3. Crea un cliente OAuth «App de escritorio»: https://console.cloud.google.com/auth/clients"
+    read -r -p "ID de cliente (vacío = no cambiar / acceso compartido): " cid
+    [[ -z "$cid" ]] || { read -r -s -p "Secreto del cliente: " secret; echo; }
   fi
+  if [[ -n "$cid" ]]; then
+    valid_client "$cid" "$secret" || die "ID de cliente o secreto inválido"
+  fi
+
+  [[ "$state" != missing ]] \
+    || rclone config create "$REMOTE_NAME" drive scope=drive --non-interactive --no-output
   info "Se abrirá el navegador para autorizar Google Drive..."
-  rclone config create "$REMOTE_NAME" drive scope=drive
-  rclone about "$REMOTE_NAME:" >/dev/null && info "Autenticación OK"
+  # Por entorno: si el login falla, la cuenta conserva las credenciales que tenía.
+  (
+    if [[ -n "$cid" ]]; then
+      export RCLONE_DRIVE_CLIENT_ID="$cid" RCLONE_DRIVE_CLIENT_SECRET="$secret"
+    fi
+    rclone config reconnect "$REMOTE_NAME:" --auto-confirm </dev/null
+  ) || die "No se pudo iniciar sesión en Google. Revisa las credenciales y vuelve a intentarlo: $APP auth --renew"
+  [[ -z "$cid" ]] || rclone config update "$REMOTE_NAME" "client_id=$cid" "client_secret=$secret" --non-interactive --no-output
+  rclone about "$REMOTE_NAME:" >/dev/null || die "Google Drive no responde. ¿Activaste la API de Google Drive en tu proyecto?"
+  info "Autenticación OK"
+}
+
+# Mismas reglas que core.check_client
+valid_client() {
+  [[ "$1" =~ ^[A-Za-z0-9._-]+\.apps\.googleusercontent\.com$ && "$2" =~ ^[A-Za-z0-9_-]{10,200}$ ]]
+}
+
+client_from_json() {
+  python3 -c 'import json, sys
+c = json.load(open(sys.argv[1], encoding="utf-8"))["installed"]
+print(c["client_id"], c["client_secret"], sep="\n")' "$1" 2>/dev/null
+}
+
+# missing | other | incomplete (un login fallido lo deja sin token) | connected
+remote_state() {
+  rclone config dump 2>/dev/null | python3 -c 'import json, sys
+c = json.load(sys.stdin).get(sys.argv[1])
+keys = ("token", "service_account_file", "service_account_credentials")
+print("missing" if c is None else "other" if c.get("type") != "drive" else
+      "connected" if c.get("env_auth") == "true" or any(c.get(k) for k in keys) else "incomplete")' "$REMOTE_NAME"
 }
 
 cmd_choose() {
@@ -699,7 +760,7 @@ cmd_desktop() {
   local src; src="$(dirname "$(readlink -f "$0")")"
   [[ -d "$src/gdsync_app" ]] || die "Ejecuta esto desde la carpeta del proyecto"
   python3 -c 'import gi; gi.require_version("Adw","1"); gi.require_version("Gtk","4.0")' 2>/dev/null \
-    || die "Faltan GTK4/libadwaita: sudo apt install python3-gi gir1.2-adw-1"
+    || die "Faltan GTK4/libadwaita: sudo apt install python3-gi gir1.2-adw-1 (en Arch: sudo pacman -S python-gobject libadwaita)"
   local share="$HOME/.local/share/$APP"
   mkdir -p "$share" "$BIN_DIR" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"
   if [[ "$(readlink -f "$src")" != "$(readlink -f "$share")" ]]; then
@@ -764,7 +825,8 @@ Uso: $APP <comando>
 
   setup           Todo en uno: instala rclone, autentica, eliges carpeta, sync y activa timer
   install-rclone  Instala/actualiza rclone en ~/.local/bin
-  auth            Autoriza tu cuenta Google Drive (navegador)
+  auth [--renew] [client_secret.json]
+                  Autoriza tu cuenta Google Drive, con tus credenciales de Google Cloud
   choose          Navega Drive y elige LA carpeta a sincronizar
   sync            Sincroniza ahora (bidireccional)
   dry-run         Muestra qué haría sync sin tocar nada

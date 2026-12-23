@@ -8,12 +8,13 @@ source "$(dirname "$0")/common.sh"
 BASE="https://github.com/CamiloFerreira/gdsync/releases/download/v$VERSION"
 DEB="gdsync_${VERSION}_all.deb"
 APPIMG="gdsync-${VERSION}-x86_64.AppImage"
+ARCH="gdsync-${VERSION}-1-any.pkg.tar.zst"
 cd "$DIST"
-sha256sum "$DEB" "$APPIMG" > SHA256SUMS
+sha256sum "$DEB" "$APPIMG" "$ARCH" > SHA256SUMS
 
-python3 - "$ROOT/release.json" "$VERSION" "$BASE" "$DEB" "$APPIMG" > update.json <<'PY'
+python3 - "$ROOT/release.json" "$VERSION" "$BASE" "$DEB" "$APPIMG" "$ARCH" > update.json <<'PY'
 import hashlib, json, sys
-rel_file, version, base, deb, appimg = sys.argv[1:]
+rel_file, version, base, deb, appimg, arch = sys.argv[1:]
 rel = json.load(open(rel_file))
 sha = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest()
 parse = lambda v: tuple(int(x) for x in v.split("."))
@@ -27,6 +28,7 @@ json.dump({
     "assets": {
         "deb": {"url": f"{base}/{deb}", "sha256": sha(deb)},
         "appimage": {"url": f"{base}/{appimg}", "sha256": sha(appimg)},
+        "pacman": {"url": f"{base}/{arch}", "sha256": sha(arch)},
     },
 }, sys.stdout, indent=2)
 PY

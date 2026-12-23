@@ -48,6 +48,11 @@ def install_kind() -> str:
     if os.environ.get("APPIMAGE"):
         return "appimage"
     if str(core.PKG_DIR).startswith("/usr/lib/gdsync"):
+        try:  # lo escribe packaging/build-arch.sh
+            if (core.PROJECT_DIR / "PACKAGE").read_text().strip() == "pacman":
+                return "pacman"
+        except OSError:
+            pass
         return "deb"
     return "source"
 
@@ -160,14 +165,18 @@ def apply(info: UpdateInfo, progress=None) -> str:
         finally:
             tmp.unlink(missing_ok=True)
         return str(target)
-    if kind == "deb":
+    if kind in ("deb", "pacman"):
+        fname, install = {
+            "deb": (f"gdsync_{info.latest}_all.deb", ["apt-get", "install", "-y", "--"]),
+            "pacman": (f"gdsync-{info.latest}-1-any.pkg.tar.zst", ["pacman", "-U", "--noconfirm", "--"]),
+        }[kind]
         d = Path(tempfile.mkdtemp(prefix="gdsync-update-"))
         try:
-            deb = _download(info.assets.get("deb", {}), d / f"gdsync_{info.latest}_all.deb", info.latest, progress)
-            deb.chmod(0o644)
+            pkg = _download(info.assets.get(kind, {}), d / fname, info.latest, progress)
+            pkg.chmod(0o644)
             d.chmod(0o755)  # apt (usuario _apt) necesita leerlo
             # pkexec muestra el diálogo de contraseña del sistema
-            r = subprocess.run(["pkexec", "apt-get", "install", "-y", "--", str(deb)],
+            r = subprocess.run(["pkexec", *install, str(pkg)],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 raise core.CoreError(core.last_err(r, "No se pudo instalar el paquete"))

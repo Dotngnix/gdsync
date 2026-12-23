@@ -276,8 +276,8 @@ class MainWindow(Adw.ApplicationWindow):
             subtitle="Google lo limita y rclone lo está retirando. Crea tu propio client_id para evitar errores 403 y cortes.",
             subtitle_lines=3, visible=False)
         self.row_client_id.add_prefix(Gtk.Image(icon_name="dialog-information-symbolic"))
-        b_cid = Gtk.Button(label="Cómo hacerlo", valign=Gtk.Align.CENTER)
-        b_cid.connect("clicked", lambda *_: Gtk.UriLauncher.new(core.DRIVE_CLIENT_ID_URL).launch(self, None, None))
+        b_cid = Gtk.Button(label="Configurar", valign=Gtk.Align.CENTER)
+        b_cid.connect("clicked", lambda *_: self._reconnect_current())
         self.row_client_id.add_suffix(b_cid)
 
         g2 = Adw.PreferencesGroup(title="Almacenamiento")
@@ -403,13 +403,16 @@ class MainWindow(Adw.ApplicationWindow):
         if d.action == "resync":
             self._confirm_resync()
         elif d.action == "reauth":
-            self.app.start_job("reauth", (self.status.config if self.status else core.read_config())["REMOTE_NAME"])
+            self._reconnect_current()
         elif d.action == "open-folder":
             self.app.open_folder()
         elif d.action == "proxy":
             self.show_proxy()
         elif d.action == "url" and d.url:
             Gtk.UriLauncher.new(d.url).launch(self, None, None)
+
+    def _reconnect_current(self):
+        self.show_login((self.status.config if self.status else core.read_config())["REMOTE_NAME"], existing=True)
 
     def update_issues(self, issues: list):
         nc = sum(1 for i in issues if i.kind == "conflict")
@@ -498,7 +501,7 @@ class MainWindow(Adw.ApplicationWindow):
         self.row_interval.set_selected(keys.index(cfg["INTERVAL"]) if cfg["INTERVAL"] in keys else 2)
 
         def done(remotes):
-            names = [r["name"] for r in remotes if r["type"] == "drive"]
+            names = [r["name"] for r in remotes if r["type"] == "drive" and r["connected"]]
             self._remote_names = names
             self.remote_model.splice(0, self.remote_model.get_n_items(), names)
             if not names:
@@ -1013,6 +1016,15 @@ class MainWindow(Adw.ApplicationWindow):
             for rm in remotes:
                 row = Adw.ActionRow(title=GLib.markup_escape_text(rm["name"]), subtitle=rm["type"])
                 row.add_prefix(Gtk.Image(icon_name="folder-remote-symbolic"))
+                if rm["type"] == "drive":
+                    b = Gtk.Button(valign=Gtk.Align.CENTER, tooltip_text="Credenciales de Google y volver a conectar")
+                    if rm["connected"]:
+                        b.set_icon_name("dialog-password-symbolic")
+                        b.add_css_class("flat")
+                    else:
+                        b.set_label("Conectar")
+                    b.connect("clicked", lambda _b, n=rm["name"]: self.show_login(n, existing=True))
+                    row.add_suffix(b)
                 if rm["name"] == in_use["REMOTE_NAME"] and in_use["REMOTE_PATH"]:
                     row.add_suffix(Gtk.Label(label="En uso", css_classes=["caption", "accent"], valign=Gtk.Align.CENTER))
                 else:
@@ -1021,24 +1033,136 @@ class MainWindow(Adw.ApplicationWindow):
                     row.add_suffix(b)
                 self.g_accounts.add(row)
                 self.remote_rows.append(row)
+                if not rm["connected"]:
+                    row.set_subtitle("Sin conectar: el inicio de sesión no terminó")
+                    continue
+                kind = rm["type"] + (" · credenciales propias" if rm["own_client"] else "")
+                row.set_subtitle(kind)
                 bg(lambda n=rm["name"]: core.about(n),
-                   lambda q, row=row, t=rm["type"]: row.set_subtitle(
+                   lambda q, row=row, t=kind: row.set_subtitle(
                        f"{t} · {core.fmt_bytes(q.get('used'))} de {core.fmt_bytes(q.get('total'))}" if q.get("total") else t))
         bg(core.list_remotes, done, self.error)
 
     def _add_account(self, *_, default_name: str = ""):
-        dlg = Adw.AlertDialog(heading="Conectar Google Drive",
-                              body="Ponle un nombre. Se abrirá el navegador para que autorices el acceso.")
-        entry = Gtk.Entry(placeholder_text="ej: trabajo", activates_default=True, text=default_name)
-        dlg.set_extra_child(entry)
+        self.show_login(default_name)
+
+    def show_login(self, name: str = "", existing: bool = False):
+        """Conectar una cuenta nueva o, con existing, volver a autorizar una que ya está en rclone."""
+        draft = getattr(self, "_login_draft", None)  # tras un fallo no hay que volver a escribir todo
+        if draft and (draft[1] != existing or (existing and draft[0] != name)):
+            draft = None
+        dlg = Adw.AlertDialog(
+            heading=f"Volver a conectar «{name}»" if existing else "Conectar Google Drive",
+            body="Usa tus propias credenciales de Google Cloud Console: rclone está retirando su acceso compartido "
+                 "y puede fallar. Después se abrirá el navegador para que autorices el acceso.")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+
+        g_help = Adw.PreferencesGroup()
+        exp = Adw.ExpanderRow(title="Cómo obtener las credenciales", subtitle="Gratis, unos minutos")
+        for title, sub, url in (
+                ("1. Activa la API de Google Drive", "Crea un proyecto si no tienes ninguno", core.CONSOLE_API_URL),
+                ("2. Publica la app en «Público»",
+                 "Tipo «Externo». Si la dejas «En prueba», agrega tu correo como usuario de prueba; "
+                 "el acceso vencerá cada 7 días", core.CONSOLE_AUDIENCE_URL),
+                ("3. Crea un cliente OAuth", "Tipo «App de escritorio». Copia sus datos o descarga el JSON",
+                 core.CONSOLE_CLIENTS_URL)):
+            row = Adw.ActionRow(title=title, subtitle=sub, subtitle_lines=4)
+            b = Gtk.Button(icon_name="adw-external-link-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat"],
+                           tooltip_text="Abrir en el navegador")
+            b.connect("clicked", lambda _b, u=url: Gtk.UriLauncher.new(u).launch(self, None, None))
+            row.add_suffix(b)
+            exp.add_row(row)
+        g_help.add(exp)
+        box.append(g_help)
+
+        g = Adw.PreferencesGroup()
+        e_name = Adw.EntryRow(title="Nombre de la cuenta", text=draft[0] if draft else name)
+        e_id = Adw.EntryRow(title="ID de cliente", text=draft[2] if draft else "")
+        e_secret = Adw.PasswordEntryRow(title="Secreto del cliente", text=draft[3] if draft else "")
+        if not existing:
+            g.add(e_name)
+        g.add(e_id)
+        g.add(e_secret)
+        r_json = Adw.ActionRow(title="Usar el JSON descargado", subtitle="client_secret_….json")
+        b_json = Gtk.Button(label="Elegir…", valign=Gtk.Align.CENTER)
+        r_json.add_suffix(b_json)
+        g.add(r_json)
+        box.append(g)
+        hint = Gtk.Label(wrap=True, xalign=0, css_classes=["caption", "dim-label"])
+        box.append(hint)
+
+        dlg.set_extra_child(box)
         dlg.add_response("cancel", "Cancelar")
         dlg.add_response("ok", "Conectar")
         dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
         dlg.set_default_response("ok")
 
+        def check(*_):
+            msg = ""
+            try:
+                cid, _s = core.check_client(e_id.get_text(), e_secret.get_text())
+                ok = core.valid_remote_name(e_name.get_text().strip())
+                if not ok:
+                    msg = "Escribe un nombre: letras, números, - o _"
+                elif not cid:
+                    msg = ("Vacío: se mantienen las credenciales que ya usa la cuenta." if existing
+                           else "Vacío: se usará el acceso compartido de rclone, que puede fallar.")
+            except core.CoreError as e:
+                ok, msg = False, str(e)
+            hint.set_label(msg)
+            dlg.set_response_enabled("ok", ok)
+
+        def pick(*_):
+            def done(d, res):
+                try:
+                    f = d.open_finish(res)
+                except GLib.Error:
+                    return
+                try:
+                    if f.query_info("standard::size", Gio.FileQueryInfoFlags.NONE, None).get_size() > 65536:
+                        raise core.CoreError("Ese archivo no es el JSON de credenciales")
+                    cid, secret = core.parse_client_json(Path(f.get_path()).read_text(encoding="utf-8"))
+                except (core.CoreError, GLib.Error, OSError, TypeError, UnicodeDecodeError) as e:
+                    hint.set_label(str(e))
+                    return
+                e_id.set_text(cid)
+                e_secret.set_text(secret)
+            flt = Gtk.FileFilter(name="JSON")
+            flt.add_pattern("*.json")
+            Gtk.FileDialog(title="Credenciales de Google", modal=True, default_filter=flt).open(self, None, done)
+
         def resp(_d, r):
             if r == "ok":
-                self.app.start_job("add-remote", entry.get_text().strip())
+                n = e_name.get_text().strip()
+                creds = (e_id.get_text().strip(), e_secret.get_text().strip())
+                self._login_draft = (n, existing, *creds)
+                self.app.start_job("reauth" if existing else "add-remote", n, creds)
+        b_json.connect("clicked", pick)
+        for e in (e_name, e_id, e_secret):
+            e.connect("changed", check)
+        check()
+        dlg.connect("response", resp)
+        dlg.present(self)
+
+    def login_done(self, ok: bool, d: core.Diagnosis | None):
+        draft = getattr(self, "_login_draft", None)
+        if ok:
+            self._login_draft = None
+        if not d:
+            return
+        dlg = Adw.AlertDialog(heading=d.title, body=d.detail)
+        dlg.add_response("close", "Cerrar")
+        if d.action == "url":
+            dlg.add_response("url", d.action_label)
+        if draft:
+            dlg.add_response("retry", "Reintentar")
+            dlg.set_response_appearance("retry", Adw.ResponseAppearance.SUGGESTED)
+
+        def resp(_d, r):
+            if r == "url":
+                Gtk.UriLauncher.new(d.url).launch(self, None, None)
+            elif r == "retry":
+                self.show_login(draft[0], existing=draft[1])
         dlg.connect("response", resp)
         dlg.present(self)
 

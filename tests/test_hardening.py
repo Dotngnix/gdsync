@@ -8,9 +8,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TMP = Path(tempfile.mkdtemp(prefix="gdsync-test-"))
@@ -45,8 +47,8 @@ def bash_load_config() -> dict:
     return dict(zip(core.CONFIG_KEYS, out.split("\0")[:4]))
 
 
-def cli(*args, **env) -> subprocess.CompletedProcess:
-    return subprocess.run([GDSYNC, *args], capture_output=True, text=True, env={**os.environ, **env}, timeout=30)
+def cli(*args, stdin=None, **env) -> subprocess.CompletedProcess:
+    return subprocess.run([GDSYNC, *args], capture_output=True, text=True, stdin=stdin, env={**os.environ, **env}, timeout=30)
 
 
 class TestLocalPath(unittest.TestCase):
@@ -199,7 +201,7 @@ class TestDiagnose(unittest.TestCase):
             "reauth": ("reauth", ["ERROR : couldn't fetch token: invalid_grant", "Bisync aborted"]),
             "resync": ("resync", ["ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings"]),
             "deletes": ("resync", ["ERROR : Safety abort: too many deletes (>50%, 10 of 12)", "Bisync aborted"]),
-            "quota": ("url", ["ERROR : googleapi: Error 403: Quota exceeded for quota metric", "Bisync aborted"]),
+            "quota": ("reauth", ["ERROR : googleapi: Error 403: Quota exceeded for quota metric", "Bisync aborted"]),
             "net": ("proxy", ["ERROR : dial tcp: lookup www.googleapis.com: no such host", "Bisync aborted"]),
             "disk": ("open-folder", ["2026/11/15 10:00:00 gdsync ERROR: El disco de /mnt/x no está conectado"]),
             "perm": ("open-folder", ["2026/11/15 10:00:00 gdsync ERROR: Sin permiso para escribir en /mnt/x"]),
@@ -216,6 +218,107 @@ class TestDiagnose(unittest.TestCase):
             self.assertIs(core.get_status().last_ok, False)
         finally:
             core.LOG_FILE.unlink()
+
+
+CID, SECRET = "123-abc.apps.googleusercontent.com", "GOCSPX-abcdef_123456"
+
+
+class TestGoogleLogin(unittest.TestCase):
+    """Con un rclone falso que guarda los remotes en un JSON."""
+
+    def setUp(self):
+        self.db, self.calls = TMP / "remotes.json", TMP / "rclone-calls"
+        self.calls.write_text("")
+        fake = FAKEBIN / "rclone"
+        fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+db, a = {str(self.db)!r}, sys.argv[1:]
+d = json.load(open(db))
+open({str(self.calls)!r}, "a").write(" ".join(a) + "\\n")
+if a[:2] == ["config", "dump"]: print(json.dumps(d))
+elif a[:2] == ["config", "create"]: d[a[2]] = {{"type": a[3]}}
+elif a[:2] == ["config", "update"]: d[a[2]].update(x.split("=", 1) for x in a[3:] if not x.startswith("--"))
+elif a[:2] == ["config", "reconnect"]:
+    if os.environ.get("FAKE_FAIL"): sys.exit("Error: access_denied")
+    d[a[2][:-1]]["token"] = os.environ.get("RCLONE_DRIVE_CLIENT_ID", "shared")
+json.dump(d, open(db, "w"))
+""")
+        fake.chmod(0o755)
+        self.addCleanup(fake.unlink)
+        old = core.ENV["PATH"]
+        core.ENV["PATH"] = f"{FAKEBIN}:{old}"
+        self.addCleanup(core.ENV.__setitem__, "PATH", old)
+
+    def remotes(self, **r):
+        self.db.write_text(json.dumps(r))
+
+    def login(self, name, new=True, **env):
+        done = threading.Event()
+        job = core.Job("add-remote", core.job_command("add-remote", name), lambda _l: None, lambda _j: done.set(),
+                       env={**core.login_env(CID, SECRET), **env}, before=lambda: core.prepare_login(name, new),
+                       after=lambda: core.finish_login(name, CID, SECRET))
+        self.assertTrue(done.wait(20))
+        return job
+
+    def test_success_saves_credentials(self):
+        self.remotes()
+        self.assertTrue(self.login("g").ok)
+        g = json.loads(self.db.read_text())["g"]
+        self.assertEqual((g["client_id"], g["client_secret"], g["token"]), (CID, SECRET, CID))
+
+    def test_failure_keeps_previous_account(self):
+        before = {"type": "drive", "token": "t", "client_id": "old"}
+        self.remotes(g=before)
+        job = self.login("g", new=False, FAKE_FAIL="1")
+        self.assertFalse(job.ok)
+        self.assertEqual(json.loads(self.db.read_text())["g"], before)
+        self.assertIn("no autorizó", core.diagnose_login(job.lines).title)
+
+    def test_new_account_never_overwrites(self):
+        self.remotes(g={"type": "drive", "token": "t"}, s3={"type": "s3"})
+        for n in ("g", "s3"):
+            self.assertFalse(self.login(n).ok)
+        self.assertNotIn("reconnect", self.calls.read_text())
+
+    def test_unfinished_login_is_not_connected_and_no_secrets(self):
+        self.remotes(g={"type": "drive", "client_id": CID, "client_secret": SECRET})
+        self.assertEqual(core.list_remotes(), [{"name": "g", "type": "drive", "connected": False, "own_client": True}])
+
+    def test_cli_auth_json(self):
+        j = TMP / "client.json"
+        j.write_text(json.dumps({"installed": {"client_id": CID, "client_secret": SECRET}}))
+        self.remotes()
+        env = {"HOME": str(TMP / "home")}
+        bindir = TMP / "home/.local/bin"
+        self.assertFalse((bindir / "rclone").exists())
+        r = cli("auth", str(j), stdin=subprocess.DEVNULL, **env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.db.read_text())["gdrive"]["client_id"], CID)
+        r = cli("auth", "--renew", str(j), stdin=subprocess.DEVNULL, FAKE_FAIL="1")
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_client_validation_matches_bash(self):
+        cases = [(CID, SECRET, True), ("x", SECRET, False), (CID, "", False), (CID, "a b" * 5, False),
+                 (CID + "\nx", SECRET, False), ("$(x)" + CID, SECRET, False)]
+        for cid, sec, good in cases:
+            with self.subTest(cid=cid, sec=sec):
+                r = subprocess.run(["bash", "-c", f"source <(sed -n '/^valid_client()/,/^}}/p' {GDSYNC}); valid_client \"$1\" \"$2\"",
+                                    "_", cid, sec])
+                self.assertEqual(r.returncode == 0, good)
+                if good:
+                    self.assertEqual(core.check_client(cid, sec), (cid, sec))
+                else:
+                    self.assertRaises(core.CoreError, core.check_client, cid, sec)
+
+    def test_json_must_be_desktop_client(self):
+        for t in ("x", "[]", '{"web": {}}', '{"installed": {}}'):
+            with self.subTest(t), self.assertRaises(core.CoreError):
+                core.parse_client_json(t)
+
+    def test_diagnosis(self):
+        for text, action in (("oauth2: \"invalid_client\"", "reauth"), ("bind: address already in use", None),
+                             ("Error 403: accessNotConfigured", "url")):
+            self.assertEqual(core.diagnose_login([text]).action, action)
 
 
 class TestFixPermissions(unittest.TestCase):
@@ -456,6 +559,16 @@ class TestUpdater(unittest.TestCase):
     def test_apply_refuses_downgrade(self):
         with self.assertRaises(core.CoreError):
             updater.apply(self.info(latest="0.0.1"))
+
+    def test_install_kind_reads_package_marker(self):
+        d = TMP / "libdir"
+        d.mkdir()
+        with mock.patch.object(core, "PKG_DIR", Path("/usr/lib/gdsync/gdsync_app")), \
+                mock.patch.object(core, "PROJECT_DIR", d), mock.patch.dict(os.environ):
+            os.environ.pop("APPIMAGE", None)
+            self.assertEqual(updater.install_kind(), "deb")
+            (d / "PACKAGE").write_text("pacman\n")
+            self.assertEqual(updater.install_kind(), "pacman")
 
     def test_cache_validation(self):
         updater.CACHE.parent.mkdir(parents=True, exist_ok=True)

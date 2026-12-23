@@ -434,8 +434,75 @@ def list_remotes() -> list[dict]:
         data = json.loads(r.stdout or "{}")
     except json.JSONDecodeError:
         return []
-    # Solo nombre y tipo: nunca tokens.
-    return [{"name": n, "type": c.get("type", "?")} for n, c in sorted(data.items())]
+    # Nombre, tipo y dos booleanos: nunca tokens ni client_secret.
+    return [{"name": n, "type": c.get("type", "?"), "connected": _connected(c),
+             "own_client": bool(c.get("client_id"))} for n, c in sorted(data.items())]
+
+
+def _connected(c: dict) -> bool:
+    """Un inicio de sesión fallido deja el remote creado pero sin token."""
+    return c.get("type") != "drive" or c.get("env_auth") == "true" or any(
+        c.get(k) for k in ("token", "service_account_file", "service_account_credentials"))
+
+
+# ------------------------------------------- inicio de sesión en Google
+
+def check_client(client_id: str, secret: str) -> tuple[str, str]:
+    """Valida las credenciales OAuth propias. Ambas vacías = no cambiar las que haya."""
+    client_id, secret = client_id.strip(), secret.strip()
+    if not client_id and not secret:
+        return "", ""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.apps\.googleusercontent\.com", client_id):
+        raise CoreError("El ID de cliente debe terminar en .apps.googleusercontent.com")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{10,200}", secret):
+        raise CoreError("Falta el secreto del cliente o no es válido")
+    return client_id, secret
+
+
+def parse_client_json(text: str) -> tuple[str, str]:
+    """Lee el client_secret_….json que descarga Google Cloud Console."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise CoreError("El archivo no es un JSON válido") from None
+    c = data.get("installed") if isinstance(data, dict) else None
+    if not isinstance(c, dict):
+        raise CoreError("Ese JSON no es de un cliente OAuth de tipo «App de escritorio»")
+    cid, secret = check_client(str(c.get("client_id") or ""), str(c.get("client_secret") or ""))
+    if not cid:
+        raise CoreError("El JSON no contiene el ID de cliente")
+    return cid, secret
+
+
+def login_env(client_id: str, secret: str) -> dict:
+    """Por entorno y no como argumentos: rclone los usa para el login sin guardarlos,
+    así que si el login falla la cuenta sigue funcionando como antes."""
+    return {"RCLONE_DRIVE_CLIENT_ID": client_id, "RCLONE_DRIVE_CLIENT_SECRET": secret} if client_id else {}
+
+
+def prepare_login(name: str, new: bool) -> None:
+    rm = next((r for r in list_remotes() if r["name"] == name), None)
+    if rm and rm["type"] != "drive":
+        raise CoreError(f"Ya existe «{name}» en rclone y no es de Google Drive: usa otro nombre")
+    if rm and new and rm["connected"]:
+        raise CoreError(f"Ya hay una cuenta conectada llamada «{name}»: usa otro nombre")
+    if not rm:
+        r = run([rclone_bin() or "rclone", "config", "create", name, "drive", "scope=drive",
+                 "--non-interactive", "--no-output"], timeout=30)
+        if r.returncode != 0:
+            raise CoreError(last_err(r, "No se pudo crear la cuenta"))
+
+
+def finish_login(name: str, client_id: str, secret: str) -> None:
+    """Tras autorizar: guarda las credenciales y comprueba que Drive responde."""
+    if client_id:
+        r = run([rclone_bin() or "rclone", "config", "update", name, f"client_id={client_id}",
+                 f"client_secret={secret}", "--non-interactive", "--no-output"], timeout=30)
+        if r.returncode != 0:
+            raise CoreError(last_err(r, "No se pudieron guardar las credenciales"))
+    r = run([rclone_bin() or "rclone", "about", f"{name}:", "--retries", "1", "--low-level-retries", "2"], timeout=60)
+    if r.returncode != 0:
+        raise CoreError(ANSI.sub("", r.stderr).strip() or "Google Drive no responde")
 
 
 def about(remote: str) -> dict:
@@ -612,7 +679,9 @@ POSTPONED = "Sync pospuesto: archivo en uso:"  # lo escribe gdsync al esperar po
 # Línea que cierra una ejecución (las escribe rclone, o gdsync al abortar antes de rclone)
 RESULT_OK = ("Bisync successful",)
 RESULT_BAD = ("Bisync aborted", "Bisync critical error", "gdsync ERROR:")
-DRIVE_CLIENT_ID_URL = "https://rclone.org/drive/#making-your-own-client-id"
+CONSOLE_API_URL = "https://console.cloud.google.com/apis/library/drive.googleapis.com"
+CONSOLE_AUDIENCE_URL = "https://console.cloud.google.com/auth/audience"
+CONSOLE_CLIENTS_URL = "https://console.cloud.google.com/auth/clients"
 
 
 def _is_result(line: str) -> bool:
@@ -638,6 +707,41 @@ class Diagnosis:
     url: str = ""
 
 
+def _diagnose_google(low: str) -> Diagnosis | None:
+    """Errores de las credenciales OAuth o del proyecto de Google Cloud."""
+    if any(k in low for k in ("invalid_client", "unauthorized_client", "deleted_client")):
+        return Diagnosis("Google no reconoce las credenciales",
+                         "El ID de cliente o el secreto no son correctos, o se borraron en Google Cloud Console.",
+                         "reauth", "Cambiar credenciales")
+    if any(k in low for k in ("accessnotconfigured", "service_disabled", "drive api has not been used")):
+        return Diagnosis("Falta activar la API de Google Drive",
+                         "Actívala en tu proyecto de Google Cloud Console, espera unos minutos y vuelve a intentarlo.",
+                         "url", "Activar API", CONSOLE_API_URL)
+    return None
+
+
+def diagnose_login(lines: list[str]) -> Diagnosis:
+    """Explica por qué falló «Conectar cuenta»."""
+    text = "\n".join(lines)
+    low = text.lower()
+    d = _diagnose_google(low)
+    if d:
+        return d
+    if "address already in use" in low:
+        return Diagnosis("Hay otro inicio de sesión a medias",
+                         "Otro proceso de rclone sigue esperando la respuesta de Google (puerto 53682). "
+                         "Termina ese inicio de sesión en el navegador o cierra ese proceso, y vuelve a intentarlo.")
+    if "access_denied" in low:
+        return Diagnosis("Google no autorizó el acceso",
+                         "Cancelaste el permiso, o tu proyecto está «En prueba» y tu correo no está entre los "
+                         "usuarios de prueba. Agrégalo o publica la app en «Público».",
+                         "url", "Abrir «Público»", CONSOLE_AUDIENCE_URL)
+    errs = [l for l in lines if l.startswith(("Error:", "[x]")) or "Fatal error" in l or "CRITICAL" in l]
+    last = re.sub(r"^(\S+ \S+ (NOTICE|CRITICAL)\s*:\s*)?(Fatal error: |Error: |\[x\] )?", "", errs[-1]) if errs else ""
+    return Diagnosis("No se pudo conectar la cuenta",
+                     last[:300] or "Si Google mostró un error en el navegador, usa tus propias credenciales de Google Cloud.")
+
+
 def diagnose(lines: list[str]) -> Diagnosis:
     """Traduce los errores de una ejecución a algo entendible y una acción sugerida."""
     text = "\n".join(lines)
@@ -645,6 +749,9 @@ def diagnose(lines: list[str]) -> Diagnosis:
     m = re.search(r"gdsync ERROR: (.+)", text)
     if m and "disco" in m.group(1).lower():
         return Diagnosis("El disco no está conectado", m.group(1).strip(), "open-folder", "Abrir carpeta")
+    d = _diagnose_google(low)
+    if d:
+        return d
     if any(k in low for k in ("invalid_grant", "token expired", "couldn't fetch token", "empty token",
                               "oauth2: cannot fetch token", "error 401")):
         return Diagnosis("Hay que volver a conectar tu cuenta",
@@ -673,7 +780,7 @@ def diagnose(lines: list[str]) -> Diagnosis:
         return Diagnosis("Google limitó las peticiones",
                          "Se volverá a intentar en la próxima sincronización. Si pasa seguido, crea tu propio "
                          "client_id de Google Drive (el compartido de rclone tiene límites y se está retirando).",
-                         "url", "Cómo hacerlo", DRIVE_CLIENT_ID_URL)
+                         "reauth", "Usar mi client_id")
     has_proxy = bool(read_config().get("PROXY"))
     if "proxyconnect" in low or "socks connect" in low or (has_proxy and "bad gateway" in low):
         return Diagnosis("El proxy no responde",
@@ -723,7 +830,7 @@ def get_status() -> Status:
         initialized=bisync_initialized(),
     )
     if st.rclone and not st.configured:
-        st.has_account = any(r["type"] == "drive" for r in list_remotes())
+        st.has_account = any(r["type"] == "drive" and r["connected"] for r in list_remotes())
     if st.timer_enabled and t.get("ActiveState") == "inactive":
         rt = systemd_props(f"{RESUME_UNIT}.timer", ["ActiveState", "NextElapseUSecRealtime"])
         if rt.get("ActiveState") == "active":
@@ -885,8 +992,12 @@ class Job:
     """Proceso en segundo plano. Callbacks se llaman desde otro hilo."""
 
     def __init__(self, kind: str, cmd: list[str], on_line: Callable[[str], None],
-                 on_done: Callable[["Job"], None]):
+                 on_done: Callable[["Job"], None], env: dict | None = None,
+                 before: Callable[[], None] | None = None, after: Callable[[], None] | None = None):
+        """before/after: pasos en el mismo hilo, antes de lanzar cmd y tras terminar bien."""
         self.kind, self.cmd = kind, cmd
+        self.env, self.before, self.after = env or {}, before, after
+        self.lines: list[str] = []  # últimas líneas, para explicar el error
         self.on_line, self.on_done = on_line, on_done
         self.code: int | None = None
         self.proc: subprocess.Popen | None = None
@@ -899,13 +1010,22 @@ class Job:
 
     def _run(self):
         try:
+            if self.before:
+                self.before()
             self.proc = subprocess.Popen(self.cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL, text=True, env=ENV, bufsize=1)
+                                         stdin=subprocess.DEVNULL, text=True,
+                                         env={**ENV, **self.env}, bufsize=1)
             assert self.proc.stdout
             for line in self.proc.stdout:
-                self.on_line(ANSI.sub("", line.rstrip("\n")))
-            self.code = self.proc.wait()
+                line = ANSI.sub("", line.rstrip("\n"))
+                self.lines = self.lines[-99:] + [line]
+                self.on_line(line)
+            code = self.proc.wait()
+            if code == 0 and self.after:
+                self.after()
+            self.code = code
         except Exception as e:  # noqa: BLE001
+            self.lines.append(f"Error: {e}")
             self.on_line(f"Error: {e}")
             self.code = -1
         self.on_done(self)
@@ -934,14 +1054,10 @@ def job_command(kind: str, arg: str = "") -> list[str]:
         return [str(GDSYNC), "sync"]
     if kind in ("dry-run", "resync", "install-rclone"):
         return [str(GDSYNC), kind]
-    if kind == "reauth":
-        if not valid_remote_name(arg):
-            raise CoreError("Cuenta inválida")
-        return [rclone_bin() or "rclone", "config", "reconnect", f"{arg}:", "--auto-confirm"]
-    if kind == "add-remote":
+    if kind in ("add-remote", "reauth"):  # add-remote: prepare_login crea antes el remote
         if not valid_remote_name(arg):
             raise CoreError("Nombre inválido: usa letras, números, - o _")
-        return [rclone_bin() or "rclone", "config", "create", arg, "drive", "scope=drive"]
+        return [rclone_bin() or "rclone", "config", "reconnect", f"{arg}:", "--auto-confirm"]
     raise CoreError(f"Acción desconocida: {kind}")
 
 

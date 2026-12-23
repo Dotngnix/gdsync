@@ -30,7 +30,8 @@ Build packages (output goes to `dist/`):
 ```bash
 bash packaging/build-deb.sh
 bash packaging/build-appimage.sh      # downloads appimagetool into build/ if missing
-bash packaging/make-update-json.sh    # needs both artifacts; writes update.json + SHA256SUMS
+bash packaging/build-arch.sh          # pacman package; needs bsdtar + zstd (no makepkg, so CI can build it)
+bash packaging/make-update-json.sh    # needs all three artifacts; writes update.json + SHA256SUMS
 ```
 
 To try the app without touching the real config, point it at temporary dirs:
@@ -63,21 +64,23 @@ Shared state, read and written by both sides:
 
 **Proxy (`PROXY` key, Ajustes › Conexión, `gdsync proxy URL|off|test`):** `scheme://[user[:pass]@]host:port` with http, https, socks4, socks4a, socks5, socks5h; `valid_proxy` (bash) and `core.check_proxy` must accept the same set. It is exported as `HTTPS_PROXY`/`HTTP_PROXY` for rclone and curl (Go speaks http(s)/socks5; socks5h is sent as socks5, Go already resolves DNS remotely). Go has no SOCKS4, so socks4/4a go through a local HTTP CONNECT bridge (`socks4_bridge_py`, run as `gdsync proxy-bridge` by the app or in the background by `use_proxy`), bound to 127.0.0.1 and exiting when its parent dies. The app applies the proxy in `core.apply_proxy` (called from `get_status`); `os.environ` is set too, except for socks5, so the updater's urllib also uses it. Network errors in `diagnose` offer the `proxy` action.
 
+**Google login (`add-remote`/`reauth` jobs, `gdsync auth`):** both run `rclone config reconnect` with the user's own OAuth client in `RCLONE_DRIVE_CLIENT_ID/SECRET`. They are saved to the remote only after the login succeeds (`core.finish_login`), so a failed login never breaks a working account. A failed login leaves a remote without token: `list_remotes` reports it as `connected: False` and it doesn't count as an account. `check_client` (Python) and `valid_client` (bash) must accept the same values. `diagnose_login` explains failures; rclone listens on port 53682, so an orphan login blocks the next one.
+
 **Same-name duplicates in Drive:** Drive allows several files with one name; rclone ignores them (`Duplicate object found`) and Drive for Windows/macOS downloads them as `x (1)`, `x (2)`… which come back every round. After a successful sync whose log shows that notice, `dedupe_remote` runs `rclone dedupe --dedupe-mode newest` (extras go to the Drive trash; same-name folders are merged).
 
-**Paths come from the file's own location.** `core.PROJECT_DIR` is the parent of the package, which holds `gdsync`, `VERSION` and `data/icons`. The same code runs from three layouts: a source checkout, the `.deb` (`/usr/lib/gdsync/`, with symlinks in `/usr/bin`), and the AppImage (`$APPDIR/usr/lib/gdsync/`). `updater.install_kind()` tells them apart by checking `$APPIMAGE` and the `/usr/lib/gdsync` prefix. The launchers `cd` into the lib dir before `python3 -m gdsync_app`, because `-m` puts the current directory first on `sys.path`.
+**Paths come from the file's own location.** `core.PROJECT_DIR` is the parent of the package, which holds `gdsync`, `VERSION` and `data/icons`. The same code runs from three layouts: a source checkout, the `.deb` (`/usr/lib/gdsync/`, with symlinks in `/usr/bin`), and the AppImage (`$APPDIR/usr/lib/gdsync/`). `updater.install_kind()` tells them apart by checking `$APPIMAGE` and the `/usr/lib/gdsync` prefix; the pacman package shares the `.deb` layout plus a `PACKAGE` marker file. The launchers `cd` into the lib dir before `python3 -m gdsync_app`, because `-m` puts the current directory first on `sys.path`.
 
 **AppImage caveat:** the mount path is temporary. So `gdsync enable` copies the CLI to `~/.local/share/gdsync/cli/` when it runs inside an AppImage, and the systemd unit's `ExecStart` points at that copy. The app re-runs `gdsync enable` at startup whenever the timer is enabled, so the units follow the installed version after an update.
 
 ## Versioning, releases and mandatory updates
 
 - `VERSION` is the single source of truth for the version. The Python package reads it at import time and the CLI reads it next to the script. Don't hardcode versions anywhere else.
-- Every push to `main` runs CI. If the tag `v$(cat VERSION)` does not exist yet, CI builds the .deb and the AppImage, generates `update.json` and `SHA256SUMS`, test-installs the .deb, and runs `gh release create`. **Bumping `VERSION` is what publishes a release.**
+- Every push to `main` runs CI. If the tag `v$(cat VERSION)` does not exist yet, CI builds the .deb, the AppImage and the Arch package, generates `update.json` and `SHA256SUMS`, test-installs the .deb, and runs `gh release create`. **Bumping `VERSION` is what publishes a release.**
 - `release.json` sets `min_supported` and `advisory`. Clients below `min_supported` are blocked:
   - The app shows a dialog that cannot be closed and refuses to start sync jobs.
   - The CLI's `security_gate` (called from `sync` and `resync`) exits with an error. It checks the network at most every 6 h and falls back to the cache when offline.
   - For a security fix, set `min_supported` to the new `VERSION`. `make-update-json.sh` fails if `min_supported` is greater than `VERSION`.
-- The repo is `Dotngnix/gdsync` (the account used to be `CamiloFerreira`; GitHub redirects). The updater only accepts asset URLs under `https://github.com/Dotngnix/gdsync/releases/download/` or the legacy `CamiloFerreira` prefix; `make-update-json.sh` keeps announcing the legacy prefix because clients < 1.5.0 accept only that one. Every asset must match its SHA-256 before it is installed. The AppImage replaces itself atomically; the .deb is installed with `pkexec apt-get install`. After an update, the app relaunches through a detached `sh -c "sleep 1.5; exec …"` so the single-instance lock is free.
+- The repo is `Dotngnix/gdsync` (the account used to be `CamiloFerreira`; GitHub redirects). The updater only accepts asset URLs under `https://github.com/Dotngnix/gdsync/releases/download/` or the legacy `CamiloFerreira` prefix; `make-update-json.sh` keeps announcing the legacy prefix because clients < 1.5.0 accept only that one. Every asset must match its SHA-256 before it is installed. The AppImage replaces itself atomically; the .deb is installed with `pkexec apt-get install`, the Arch package with `pkexec pacman -U`. After an update, the app relaunches through a detached `sh -c "sleep 1.5; exec …"` so the single-instance lock is free.
 
 ## Security invariants (covered by tests — keep them)
 
@@ -91,7 +94,7 @@ Shared state, read and written by both sides:
 
 ## Conventions
 
-- Never pass rclone config secrets to the UI; `list_remotes` returns only the name and type.
+- Never pass rclone config secrets to the UI; `list_remotes` returns only the name, the type and two booleans (`connected`, `own_client`).
 - rclone lives in `~/.local/bin` (installed by `gdsync install-rclone`, minimum `RCLONE_MIN=1.66.0`). Distro packages are too old for the bisync flags we use. `core.ENV` prepends `~/.local/bin` to `PATH` for every subprocess.
 - Adw rows treat titles and subtitles as markup, so wrap dynamic text in `GLib.markup_escape_text`.
 - Target platform is GTK 4.14 and libadwaita 1.5 (Ubuntu 24.04). Don't use APIs newer than these.

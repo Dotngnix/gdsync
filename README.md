@@ -11,6 +11,11 @@ Descarga el paquete desde [Releases](https://github.com/Dotngnix/gdsync/releases
 sudo apt install ./gdsync_*_all.deb
 ```
 
+**Arch / CachyOS / Manjaro**
+```bash
+sudo pacman -U ./gdsync-*-any.pkg.tar.zst
+```
+
 **AppImage** (necesita GTK4 y libadwaita ≥ 1.5 en el sistema: Ubuntu 24.04+, Fedora 39+, Debian 13+)
 ```bash
 chmod +x gdsync-*-x86_64.AppImage && ./gdsync-*-x86_64.AppImage
@@ -28,7 +33,7 @@ En GNOME, el icono de la bandeja necesita la extensión *AppIndicator*. Ubuntu l
 
 1. Abre **Google Drive Sync**. La pantalla de bienvenida te guía en tres pasos:
    - instalar rclone (en `~/.local/bin`, sin sudo);
-   - conectar tu cuenta de Google (se abre el navegador);
+   - conectar tu cuenta de Google con [tus credenciales](#credenciales-de-google) (se abre el navegador);
    - elegir qué sincronizar.
 2. En **Carpeta**, navega por tu Drive, pulsa *Usar esta carpeta* (o *Usar todo mi Drive* en la raíz para sincronizar «Mi unidad» completa), elige la carpeta local y la frecuencia, y luego **Guardar**.
 3. Listo: queda activada la sincronización automática y la app arranca con la sesión.
@@ -44,6 +49,17 @@ Desde el icono de la bandeja puedes **pausar la sincronización 1 hora o hasta m
 
 Si cierras la ventana, la app sigue en la bandeja. Para cerrarla del todo usa **Salir** en el menú del icono, o `Ctrl+Q`.
 
+### Credenciales de Google
+
+rclone está retirando su acceso compartido a Google Drive, así que conviene usar uno propio (es gratis):
+
+1. En [Google Cloud Console](https://console.cloud.google.com/apis/library/drive.googleapis.com) crea un proyecto y activa la **API de Google Drive**.
+2. En [Público](https://console.cloud.google.com/auth/audience) elige *Externo* y publica la app. Si la dejas *En prueba*, agrega tu correo como usuario de prueba; el acceso vencerá cada 7 días.
+3. En [Clientes](https://console.cloud.google.com/auth/clients) crea un cliente OAuth de tipo **App de escritorio**.
+4. En gdsync, pulsa **Conectar** (o el botón de la llave en Ajustes › Cuentas) y pega el ID y el secreto, o elige el JSON descargado. Desde la terminal: `gdsync auth client_secret.json`.
+
+Google avisará de que la app no está verificada: es la tuya, así que puedes continuar en *Configuración avanzada*.
+
 ### CLI
 
 El mismo motor se puede usar desde la terminal (`gdsync`, o `./gdsync.AppImage cli` en el AppImage):
@@ -57,6 +73,7 @@ gdsync setup | sync | dry-run | resync | status | logs | enable | disable | vers
 - La app revisa si hay versiones nuevas al arrancar y cada 6 horas. Si hay una, muestra un aviso con el botón **Actualizar**:
   - **AppImage**: se reemplaza a sí misma.
   - **.deb**: se instala con `pkexec apt`.
+  - **Arch**: se instala con `pkexec pacman -U`.
   - **Código fuente**: te lleva al release.
 - La descarga se verifica con **SHA-256** y solo se aceptan URLs de los releases de este repo.
 - **Actualizaciones obligatorias**: si tu versión es menor que `min_supported` (o sea, tiene una vulnerabilidad conocida), la app bloquea la sincronización con un diálogo que no se puede cerrar. El CLI y el timer también se niegan a sincronizar hasta que actualices. Más detalles en [SECURITY.md](SECURITY.md).
@@ -66,7 +83,7 @@ gdsync setup | sync | dry-run | resync | status | logs | enable | disable | vers
 Los releases salen automáticamente de `main`:
 
 1. Haz tus cambios y sube el número en `VERSION` (por ejemplo `1.0.0` → `1.1.0`).
-2. `git push`. GitHub Actions valida el código, compila el **.deb** y el **AppImage**, genera `update.json` y `SHA256SUMS`, y crea el release `vX.Y.Z` con notas automáticas.
+2. `git push`. GitHub Actions valida el código, compila el **.deb**, el **AppImage** y el paquete de **Arch**, genera `update.json` y `SHA256SUMS`, y crea el release `vX.Y.Z` con notas automáticas.
 
 Si un push no cambia `VERSION`, solo se valida el código y no se publica nada.
 
@@ -83,6 +100,5 @@ Si un push no cambia `VERSION`, solo se valida el código y no se publica nada.
 - Los Google Docs/Sheets/Slides nativos se omiten.
 - **Protección**: bisync se detiene si un sync va a borrar más del 50% de los archivos.
 - **Sync sin sesión iniciada**: `sudo loginctl enable-linger $USER`.
-- El client_id compartido de rclone tiene límites de velocidad. Si sincronizas mucho, conviene [crear el tuyo](https://rclone.org/drive/#making-your-own-client-id).
 
 Licencia MIT.

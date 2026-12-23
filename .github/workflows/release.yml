@@ -1,7 +1,7 @@
 name: CI / Release
 
 # Cada push a main se valida. Si VERSION cambió (no existe el tag vX.Y.Z),
-# se compilan .deb + AppImage y se publica el release automáticamente.
+# se compilan .deb + AppImage + paquete Arch y se publica el release automáticamente.
 on:
   push:
     branches: [main]
@@ -75,6 +75,11 @@ jobs:
         run: |
           bash packaging/build-appimage.sh
 
+      - name: Build paquete Arch
+        run: |
+          command -v bsdtar >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq libarchive-tools zstd; }
+          bash packaging/build-arch.sh
+
       - name: update.json + SHA256SUMS
         run: bash packaging/make-update-json.sh && cat dist/update.json
 
@@ -101,5 +106,6 @@ jobs:
             --notes "$NOTES" \
             dist/gdsync_${V}_all.deb \
             dist/gdsync-${V}-x86_64.AppImage \
+            dist/gdsync-${V}-1-any.pkg.tar.zst \
             dist/update.json \
             dist/SHA256SUMS

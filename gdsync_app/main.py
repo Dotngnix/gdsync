@@ -116,6 +116,8 @@ class App(Adw.Application):
                         "gdsync está en la barra superior. Usa «Salir» en su menú para cerrarlo del todo.")
 
     def quit_app(self):
+        if self.job and self.job.kind in ("add-remote", "reauth"):
+            self.job.cancel()  # si no, rclone queda ocupando el puerto del inicio de sesión
         self.release()
         self.quit()
 
@@ -222,7 +224,7 @@ class App(Adw.Application):
         bg(lambda: core.set_timer(want), lambda _: self.refresh(), lambda e: self.notify("Error", str(e)))
 
     # ------------------------------------------------------------ tareas
-    def start_job(self, kind: str, arg: str = ""):
+    def start_job(self, kind: str, arg: str = "", creds: tuple[str, str] = ("", "")):
         if self.blocked and kind in ("sync", "resync", "dry-run"):
             self.show_mandatory()
             return
@@ -231,6 +233,12 @@ class App(Adw.Application):
             return
         try:
             cmd = core.job_command(kind, arg)
+            extra = {}
+            if kind in ("add-remote", "reauth"):
+                cid, secret = core.check_client(*creds)
+                extra = {"env": core.login_env(cid, secret),
+                         "before": lambda: core.prepare_login(arg, new=kind == "add-remote"),
+                         "after": lambda: core.finish_login(arg, cid, secret)}
         except core.CoreError as e:
             self.win.error(e)
             return
@@ -244,7 +252,7 @@ class App(Adw.Application):
         quiet = kind in ("sync", "resync")
         self.job = core.Job(kind, cmd,
                             on_line=lambda l: None if quiet and not l.startswith(("==>", "[!]", "[x]")) else GLib.idle_add(self.win.append_lines, [l]),
-                            on_done=lambda j: GLib.idle_add(self._job_done, j))
+                            on_done=lambda j: GLib.idle_add(self._job_done, j), **extra)
         self.refresh()
 
     def _job_done(self, job: core.Job):
@@ -263,6 +271,7 @@ class App(Adw.Application):
         if job.kind in ("add-remote", "reauth"):
             self.win.load_settings()
             self.win.load_folder_page()
+            self.win.login_done(ok, None if ok or job.cancelled else core.diagnose_login(job.lines))
         if job.kind in ("sync", "resync", "install-rclone"):
             self._quota_remote = None
         if job.kind in ("sync", "resync"):
@@ -297,7 +306,7 @@ class App(Adw.Application):
         """Ruta (sin citar) del ejecutable que relanza esta instalación."""
         if os.environ.get("APPIMAGE"):
             return os.environ["APPIMAGE"]
-        if updater.install_kind() == "deb":
+        if updater.install_kind() in ("deb", "pacman"):
             return "/usr/bin/gdsync-desktop"
         launcher = shutil.which("gdsync-desktop", path=core.ENV["PATH"])
         return launcher or str(core.PROJECT_DIR / "gdsync-desktop")
